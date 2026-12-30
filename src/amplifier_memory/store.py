@@ -741,7 +741,10 @@ def _restore_state(
         # mode/blob/stage exactly.  An empty tuple deliberately leaves the target absent.
         lines.append(f"0 {zero}\t{target}")
         lines.extend(entries)
-    _git.git(["update-index", "--index-info"], cwd=home, stdin_text="\n".join(lines) + "\n")
+    # NUL-terminated (`-z`): text-mode stdin on Windows turns "\n" into "\r\n", and git
+    # would then read the "\r" as part of every path.
+    records = "".join(f"{line}\0" for line in lines)
+    _git.git(["update-index", "-z", "--index-info"], cwd=home, stdin_text=records)
 
 
 def _restore_from_head(home: Path, targets: list[str]) -> None:

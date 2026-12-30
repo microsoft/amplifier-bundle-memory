@@ -322,7 +322,7 @@ def test_unrelated_staged_path_refuses_before_corrected_acceptance_mutates_targe
 def test_new_git_index_and_transition_arguments_are_documented():
     checks = {
         "ls-files": ("--stage", "-z"),
-        "update-index": ("--index-info",),
+        "update-index": ("-z", "--index-info"),
         "diff": ("--cached", "--name-only", "--binary"),
         "diff-tree": ("--no-commit-id", "--name-only", "-r"),
     }
