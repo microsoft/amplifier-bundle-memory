@@ -58,9 +58,14 @@ Nothing half-written survives a refusal (store.v2 Core 1: every mutation is one 
 Every file this writer touches is written by `_atomic_write` — a temp file in the same
 directory, `fsync`, then `os.replace`, which is atomic on POSIX — so no reader ever sees a
 partial line. And every write is wrapped in `_reverting`: if anything after it raises, the
-file is restored from `HEAD` and unstaged, leaving `git status --porcelain` empty. Without
+file and its index entry are restored to exactly what they were before the call. Without
 that, a save whose commit failed left the new text staged, and the *next* save's `git add`
-swept it into an unrelated commit.
+swept it into an unrelated commit. A file that existed before the call is never deleted,
+whether or not git has ever seen it.
+
+A store directory that is not yet its own repository (files copied or synced from another
+device without `.git/`) is initialized around its existing files before the first write
+(`_writable_store`).
 """
 
 from __future__ import annotations
@@ -573,8 +578,15 @@ def _require_enabled(path: Path) -> Path:
 
 
 def _writable_store(home: str | os.PathLike[str] | None) -> Path:
-    """The instance a writer may write to: it exists (§1) and it is not inert (§11)."""
-    return _require_enabled(_require_store(home))
+    """The instance a writer may write to: it exists (§1) and it is not inert (§11).
+
+    It may have arrived without its history (files copied or synced without `.git/`).
+    `init` adopts it: it never overwrites a file, and commits what is already there.
+    """
+    path = _require_enabled(_require_store(home))
+    if not (_git.is_repo(path) and _git.head_or_none(path)):
+        init(path)
+    return path
 
 
 # --------------------------------------------------------------------------- the lock
@@ -688,19 +700,62 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def _restore_from_head(home: Path, targets: list[str]) -> None:
-    """Put `targets` back exactly as HEAD has them, in the working tree and the index.
+def _atomic_write_bytes(path: Path, content: bytes) -> None:
+    """Restore a pre-existing file exactly, including a human's unrelated bytes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
-    Both halves matter. The working tree is what the inject hook reads on every model
-    request; the index is what the *next* commit would sweep up.
+
+def _index_entries(home: Path, target: str) -> tuple[str, ...]:
+    """The exact index entries for one target, including an explicitly empty entry set."""
+    output = _git.git(["ls-files", "--stage", "-z", "--", target], cwd=home).stdout
+    return tuple(entry for entry in output.split("\0") if entry)
+
+
+def _restore_state(
+    home: Path, before: dict[str, bytes | None], index: dict[str, tuple[str, ...]]
+) -> None:
+    """Restore target bytes and their exact prior index entries, leaving every other entry alone.
+
+    `None` means the file did not exist before the call, and only then is it removed.
+    """
+    for target, content in before.items():
+        if content is None:
+            (home / target).unlink(missing_ok=True)
+        else:
+            _atomic_write_bytes(home / target, content)
+    zero = "0" * 40
+    lines: list[str] = []
+    for target, entries in index.items():
+        # The removal first discards only this target's entries (including conflict stages);
+        # replaying the captured `ls-files --stage` records then restores every original
+        # mode/blob/stage exactly.  An empty tuple deliberately leaves the target absent.
+        lines.append(f"0 {zero}\t{target}")
+        lines.extend(entries)
+    # NUL-terminated (`-z`): text-mode stdin on Windows turns "\n" into "\r\n", and git
+    # would then read the "\r" as part of every path.
+    records = "".join(f"{line}\0" for line in lines)
+    _git.git(["update-index", "-z", "--index-info"], cwd=home, stdin_text=records)
+
+
+def _restore_from_head(home: Path, targets: list[str]) -> None:
+    """Put `targets` back as HEAD has them, after a commit that landed but did not verify.
+
+    A target HEAD does not carry is left alone: rollback never deletes on git's say-so.
     """
     for target in targets:
-        committed = _git.show(home, f"HEAD:{target}")
-        path = home / target
-        if committed is None:
-            path.unlink(missing_ok=True)
-        else:
-            _atomic_write(path, committed)
+        committed = _git.show_bytes(home, f"HEAD:{target}")
+        if committed is not None:
+            _atomic_write_bytes(home / target, committed)
     _git.unstage(home, targets)
 
 
@@ -712,12 +767,21 @@ def _reverting(home: Path, targets: list[str]) -> Iterator[None]:
     working tree (published to the model by the inject hook on the next request) and in
     the index (committed by the next unrelated write). A refusal that leaves the change
     behind is not a refusal.
+
+    If nothing was committed, the pre-call bytes and index entries come back. HEAD is not
+    that state: it lacks a file git has never seen, and any uncommitted hand edit.
     """
+    head = _git.head_or_none(home)
+    before = {t: (home / t).read_bytes() if (home / t).exists() else None for t in targets}
+    index = {t: _index_entries(home, t) for t in targets}
     try:
         yield
     except BaseException as failure:
         try:
-            _restore_from_head(home, targets)
+            if _git.head_or_none(home) == head:
+                _restore_state(home, before, index)
+            else:
+                _restore_from_head(home, targets)
         except Exception as rollback:  # noqa: BLE001 - the original refusal is still the answer
             # Never swallowed: the original failure is what the caller asked about, but a
             # failed rollback means the store really is left dirty, and saying so is the
@@ -861,7 +925,8 @@ def init(
     plane" keep reading true; drop the parameter when the last of them stops.
     """
     path = store_home(home)
-    if (path / "MEMORY.md").is_file() and _git.is_repo(path):
+    # A repository with no commit is an unfinished adoption, not a store that is already there.
+    if (path / "MEMORY.md").is_file() and _git.is_repo(path) and _git.head_or_none(path):
         return _already_there(path)
 
     path.mkdir(parents=True, exist_ok=True)
@@ -895,16 +960,19 @@ def init(
 
         # store.v2 §1: `usage.jsonl` exists on disk but is never committed, so it is
         # created above and left out of the commit — `git add` on an ignored path errors.
-        paths = [*TRACKED_LAYOUT_FILES, TOPICS_KEEP, STORE_GITIGNORE]
+        # An adopted store may already hold topic files; they are memory too.
+        paths = [*TRACKED_LAYOUT_FILES, TOPICS_KEEP, STORE_GITIGNORE, *topic_files(path)]
         # AGENTS.md rule 10: assert the post-state before the commit; gate on the assert.
         missing = [
             p for p in (*LAYOUT_FILES, TOPICS_KEEP, STORE_GITIGNORE) if not (path / p).is_file()
         ]
         if missing:
             raise StoreMissing(f"init failed to create {missing} under {path}")
-        sha, _ = _commit_or_already_applied(
-            path, "init: memory store (store.v3 \u00a72 layout)", paths, operation="commit"
-        )
+        # A failed commit leaves nothing staged and every file as it was; a retry adopts.
+        with _reverting(path, paths):
+            sha, _ = _commit_or_already_applied(
+                path, "init: memory store (store.v3 \u00a72 layout)", paths, operation="commit"
+            )
     return InitResult(home=path, existed=False, created=sorted(created), commit=sha)
 
 
@@ -1007,6 +1075,8 @@ def _last_clean_commit(home: Path, target: str) -> str | None:
     Read as bytes and decoded strictly: a commit carrying a byte that is not UTF-8 is not
     a commit worth restoring from, and a tolerant decode would hide exactly that.
     """
+    if not _git.is_repo(home):
+        return None  # never restore from a parent repository's history
     for record in _git.log_records(home):
         raw = _git.show_bytes(home, f"{record['sha']}:{target}")
         if raw is None:
@@ -1790,7 +1860,8 @@ def _untrack_usage(home: Path) -> str | None:
     memory (§2) and none of it is deleted — `git rm --cached` unstages the path and
     leaves the working-tree file untouched.
     """
-    if not _git.is_tracked(home, "usage.jsonl"):
+    # `is_repo`: before adoption git answers for a parent repository, never commit there.
+    if not (_git.is_tracked(home, "usage.jsonl") and _git.is_repo(home)):
         return None
 
     gitignore = home / STORE_GITIGNORE

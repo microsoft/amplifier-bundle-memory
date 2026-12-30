@@ -65,7 +65,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -86,6 +85,7 @@ from .store import (
     _commit_or_already_applied,
     _committed,
     _exclusive,
+    _index_entries,
     _json_field,
     _memory_cap_error,
     _next_id,
@@ -95,6 +95,7 @@ from .store import (
     _require_one_line,
     _require_store,
     _require_wellformed,
+    _restore_state,
     _reverting,
     _writable_store,
     commit_subject_memory,
@@ -788,42 +789,6 @@ def _find(items: Sequence[Suggestion], sid: str) -> Suggestion:
     )
 
 
-def _atomic_write_bytes(path: Path, content: bytes) -> None:
-    """Restore a pre-existing file exactly, including a human's unrelated bytes."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
-
-
-def _index_entries(home: Path, target: str) -> tuple[str, ...]:
-    """The exact index entries for one target, including an explicitly empty entry set."""
-    output = _git.git(["ls-files", "--stage", "-z", "--", target], cwd=home).stdout
-    return tuple(entry for entry in output.split("\0") if entry)
-
-
-def _restore_corrected_state(home: Path, before: dict[str, bytes], index: dict[str, tuple[str, ...]]) -> None:
-    """Restore target bytes and their exact prior index entries, leaving every other entry alone."""
-    for target, content in before.items():
-        _atomic_write_bytes(home / target, content)
-    zero = "0" * 40
-    lines: list[str] = []
-    for target, entries in index.items():
-        # The removal first discards only this target's entries (including conflict stages);
-        # replaying the captured `ls-files --stage` records then restores every original
-        # mode/blob/stage exactly.  An empty tuple deliberately leaves the target absent.
-        lines.append(f"0 {zero}\t{target}")
-        lines.extend(entries)
-    _git.git(["update-index", "--index-info"], cwd=home, stdin_text="\n".join(lines) + "\n")
-
-
 def _staged_non_targets(home: Path, targets: set[str]) -> list[str]:
     """Paths already staged by a caller that this atomic commit must never sweep in."""
     staged = _git.git(["diff", "--cached", "--name-only"], cwd=home).stdout.splitlines()
@@ -984,7 +949,7 @@ def accept_corrected(
             }:
                 raise WriteNotLanded("corrected acceptance write did not land; refusing to commit")
         except BaseException:
-            _restore_corrected_state(path, before, index)
+            _restore_state(path, before, index)
             raise
 
         try:
@@ -999,7 +964,7 @@ def accept_corrected(
                     "commit outcome is unknown; inspect the memory store before retrying"
                 ) from head_error
             if head_after == head_before:
-                _restore_corrected_state(path, before, index)
+                _restore_state(path, before, index)
                 raise
             sha, note = head_after, None
         except BaseException as commit_error:
@@ -1016,7 +981,7 @@ def accept_corrected(
             sha, note = head_after, None
 
         if sha == head_before:
-            _restore_corrected_state(path, before, index)
+            _restore_state(path, before, index)
             raise WriteNotLanded("corrected acceptance commit did not advance HEAD")
         try:
             _assert_corrected_acceptance(
