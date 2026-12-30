@@ -37,6 +37,7 @@ jobs:
         run: >-
           .venv/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }} -m pytest -q
           tests/test_concurrency.py
+          tests/test_adopt_and_rollback.py
           tests/test_store.py::test_store_roundtrip_with_utf8_git_io
           tests/test_store.py::test_git_encoding_overrides_preserve_provenance_and_user_config
           tests/test_store.py::test_git_command_scoped_config_is_documented

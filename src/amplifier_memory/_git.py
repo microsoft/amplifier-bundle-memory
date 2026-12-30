@@ -10,6 +10,7 @@ by running it, not by assuming.
 from __future__ import annotations
 
 import subprocess
+import time
 from pathlib import Path
 
 # Record/unit separators for machine-readable `git log` output. Chosen because
@@ -52,6 +53,13 @@ def git(
 
 
 def init_repo(home: Path) -> None:
+    """`git init`, retried: processes adopting one directory at once collide inside git."""
+    for _ in range(50):
+        try:
+            git(["init", "-b", "main"], cwd=home)
+            return
+        except subprocess.CalledProcessError:
+            time.sleep(0.05)
     git(["init", "-b", "main"], cwd=home)
 
 
@@ -61,6 +69,13 @@ def get_config(home: Path, key: str) -> str | None:
 
 
 def is_repo(home: Path) -> bool:
+    """True when `home` is its **own** repository (store.v3 \u00a71).
+
+    A store that merely sits inside another repository (a dotfiles repo, say) is not:
+    git would walk up and commit into, and read `HEAD:<file>` from, the parent.
+    """
+    if not (home / ".git").exists():
+        return False
     proc = git(["rev-parse", "--is-inside-work-tree"], cwd=home, check=False)
     return proc.returncode == 0 and proc.stdout.strip() == "true"
 
@@ -138,6 +153,12 @@ def unstage(home: Path, paths: list[str]) -> None:
 def head(home: Path) -> str:
     """The current HEAD sha."""
     return git(["rev-parse", "HEAD"], cwd=home).stdout.strip()
+
+
+def head_or_none(home: Path) -> str | None:
+    """The current HEAD sha, or None for a repository with no commit yet."""
+    proc = git(["rev-parse", "--verify", "-q", "HEAD"], cwd=home, check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else None
 
 
 def show_bytes(home: Path, spec: str) -> bytes | None:
