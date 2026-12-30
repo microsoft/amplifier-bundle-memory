@@ -53,8 +53,12 @@ def git(
 
 
 def init_repo(home: Path) -> None:
-    """`git init`, retried: processes adopting one directory at once collide inside git."""
-    for _ in range(50):
+    """`git init`, retried: processes adopting one directory at once collide inside git.
+
+    The retries are few: a collision clears at once, and a permanent failure (no
+    permission) must surface quickly.
+    """
+    for _ in range(9):
         try:
             git(["init", "-b", "main"], cwd=home)
             return
@@ -72,12 +76,14 @@ def is_repo(home: Path) -> bool:
     """True when `home` is its **own** repository (store.v3 \u00a71).
 
     A store that merely sits inside another repository (a dotfiles repo, say) is not:
-    git would walk up and commit into, and read `HEAD:<file>` from, the parent.
+    git would walk up and commit into, and read `HEAD:<file>` from, the parent. A `.git`
+    entry is not enough: git skips an empty or invalid one and walks up all the same, so
+    git itself must report `home` as the top of the work tree (an empty `--show-cdup`).
     """
     if not (home / ".git").exists():
         return False
-    proc = git(["rev-parse", "--is-inside-work-tree"], cwd=home, check=False)
-    return proc.returncode == 0 and proc.stdout.strip() == "true"
+    proc = git(["rev-parse", "--is-inside-work-tree", "--show-cdup"], cwd=home, check=False)
+    return proc.returncode == 0 and proc.stdout.splitlines() == ["true", ""]
 
 
 def add(home: Path, paths: list[str]) -> None:

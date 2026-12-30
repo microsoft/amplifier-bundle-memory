@@ -925,7 +925,8 @@ def init(
     plane" keep reading true; drop the parameter when the last of them stops.
     """
     path = store_home(home)
-    if (path / "MEMORY.md").is_file() and _git.is_repo(path):
+    # A repository with no commit is an unfinished adoption, not a store that is already there.
+    if (path / "MEMORY.md").is_file() and _git.is_repo(path) and _git.head_or_none(path):
         return _already_there(path)
 
     path.mkdir(parents=True, exist_ok=True)
@@ -967,9 +968,11 @@ def init(
         ]
         if missing:
             raise StoreMissing(f"init failed to create {missing} under {path}")
-        sha, _ = _commit_or_already_applied(
-            path, "init: memory store (store.v3 \u00a72 layout)", paths, operation="commit"
-        )
+        # A failed commit leaves nothing staged and every file as it was; a retry adopts.
+        with _reverting(path, paths):
+            sha, _ = _commit_or_already_applied(
+                path, "init: memory store (store.v3 \u00a72 layout)", paths, operation="commit"
+            )
     return InitResult(home=path, existed=False, created=sorted(created), commit=sha)
 
 
@@ -1857,7 +1860,8 @@ def _untrack_usage(home: Path) -> str | None:
     memory (§2) and none of it is deleted — `git rm --cached` unstages the path and
     leaves the working-tree file untouched.
     """
-    if not _git.is_tracked(home, "usage.jsonl"):
+    # `is_repo`: before adoption git answers for a parent repository, never commit there.
+    if not (_git.is_tracked(home, "usage.jsonl") and _git.is_repo(home)):
         return None
 
     gitignore = home / STORE_GITIGNORE

@@ -74,6 +74,71 @@ def test_save_into_a_store_inside_another_repository_leaves_that_repository_alon
     assert _git.head(tmp_path) == parent_head
 
 
+def test_an_empty_git_directory_inside_another_repository_is_not_the_stores_own(
+    tmp_path: Path,
+) -> None:
+    _git.init_repo(tmp_path)
+    home = _synced(tmp_path)
+    (home / ".git").mkdir()
+    # The parent tracks the store's usage log: the worst case for the usage migration.
+    (home / "usage.jsonl").write_bytes(b"")
+    _git.commit(tmp_path, "parent", ["synced/usage.jsonl"], identity=("t", "t@example.invalid"))
+    parent_head, parent_index = _git.head(tmp_path), _index(tmp_path)
+    assert not _git.is_repo(home)
+
+    amplifier_memory.log_usage("loaded", "MEMORY.md", "s-0", home=home)
+    assert (_git.head(tmp_path), _index(tmp_path)) == (parent_head, parent_index)
+
+    result = _save(home)
+
+    assert (_git.head(tmp_path), _index(tmp_path)) == (parent_head, parent_index)
+    assert _git.is_repo(home)
+    assert _git.show_bytes(home, "HEAD:MEMORY.md") == SYNCED + f"{result.line}\n".encode()
+
+
+@pytest.mark.parametrize("repo", [False, True], ids=["no-git", "existing-repo-without-head"])
+def test_a_failed_adoption_stages_nothing_and_a_retry_completes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repo: bool
+) -> None:
+    home = _synced(tmp_path)
+    if repo:
+        _git.init_repo(home)
+    with monkeypatch.context() as broken:
+        _fail_commits(broken)
+        with pytest.raises(amplifier_memory.GitFailed):
+            amplifier_memory.init(home)
+
+    assert _git.head_or_none(home) is None
+    assert _index(home) == ""
+    assert (home / "MEMORY.md").read_bytes() == SYNCED
+    assert (home / "topics" / "yaml.md").read_bytes() == TOPIC
+
+    retried = amplifier_memory.init(home)
+
+    assert not retried.existed
+    assert _git.show_bytes(home, "HEAD:MEMORY.md") == SYNCED
+    assert _git.show_bytes(home, "HEAD:topics/yaml.md") == TOPIC
+    assert _git.git(["status", "--porcelain"], cwd=home).stdout == ""
+
+
+def test_a_failed_adoption_keeps_what_was_staged_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _synced(tmp_path)
+    _git.init_repo(home)
+    _git.add(home, ["MEMORY.md"])
+    edited = SYNCED + b"- [m-002] unstaged hand edit\n"
+    (home / "MEMORY.md").write_bytes(edited)
+    index = _index(home)
+    _fail_commits(monkeypatch)
+
+    with pytest.raises(amplifier_memory.GitFailed):
+        amplifier_memory.init(home)
+
+    assert (home / "MEMORY.md").read_bytes() == edited
+    assert _index(home) == index
+
+
 @pytest.mark.parametrize("repo", [False, True], ids=["no-git", "untracked-in-empty-repo"])
 def test_a_failed_commit_never_removes_a_memory_git_has_not_seen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repo: bool

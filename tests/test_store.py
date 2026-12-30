@@ -795,7 +795,7 @@ GIT_ARGV_UNDER_TEST = {
     "commit": ["-F <file>"],
     "log": ["--grep=<pattern>", "--format=<format>"],
     "rev-list": ["--count"],
-    "rev-parse": ["--is-inside-work-tree"],
+    "rev-parse": ["--is-inside-work-tree", "--show-cdup", "--verify", "-q"],
     "status": ["--porcelain"],
     # Added by this lane: the writer re-reads the committed tree after every commit.
     "show": ["<object>"],
